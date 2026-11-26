@@ -1860,8 +1860,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     const bool atSignIn = g_packaged && sinceSignIn >= 0 && sinceSignIn < SIGN_IN_WINDOW_S;
     HANDLE mtx = CreateMutexW(nullptr, TRUE, g_test ? L"Local\\VagiiMouseTest" : L"Local\\VagiiMouseSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // A second launch right after sign-in (Windows reopening apps) must not pop the window open.
-        if (!atSignIn)
+        // A second launch right after sign-in (Windows reopening apps, or a second install's startup
+        // entry) or a tray-only launch must not pop the running copy's window open.
+        if (!atSignIn && !wcsstr(cmd, L"--tray"))
             if (HWND other = FindWindowW(cls, nullptr)) PostMessageW(other, WM_SHOWME, 0, 0);
         if (g_packaged) LaunchLog(L"second launch, " + std::to_wstring(sinceSignIn) + L" s after sign-in -> " + (atSignIn ? L"ignored" : L"showed window"));
         return 0;
