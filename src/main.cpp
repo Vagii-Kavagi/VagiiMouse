@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <thread>
 #include <appmodel.h>
+#include <wtsapi32.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
@@ -1783,6 +1784,47 @@ static void DarkMenus() {
     }
 }
 
+// Seconds since this Windows session signed in, or -1 if Windows won't say.
+static long long SecondsSinceSignIn() {
+    WTSINFOW* info = nullptr;
+    DWORD n = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfo, (LPWSTR*)&info, &n) || !info) return -1;
+    long long logon = info->LogonTime.QuadPart, now = info->CurrentTime.QuadPart;
+    WTSFreeMemory(info);
+    if (!logon || now < logon) return -1;
+    return (now - logon) / 10000000;
+}
+// Store installs: any launch in the first minutes after sign-in is the startup task or Windows
+// reopening apps from before a restart; both should leave Vagii Mouse in the tray. (Relying on the
+// activation kind alone wasn't enough on a real machine.)
+static const long long SIGN_IN_WINDOW_S = 120;
+
+// One line per launch in DataDir()\launch.log (last ~40 lines), for diagnosing startup behaviour.
+static void LaunchLog(const std::wstring& line) {
+    if (g_test) return;
+    std::wstring path = DataDir() + L"\\launch.log";
+    CreateDirectoryW(DataDir().c_str(), nullptr);
+    std::wstring text;
+    if (FILE* f = _wfopen(path.c_str(), L"rt, ccs=UTF-8")) {
+        wchar_t buf[512];
+        std::vector<std::wstring> lines;
+        while (fgetws(buf, 512, f)) lines.push_back(buf);
+        fclose(f);
+        size_t from = lines.size() > 39 ? lines.size() - 39 : 0;
+        for (size_t i = from; i < lines.size(); i++) text += lines[i];
+    }
+    time_t t = time(nullptr);
+    tm lt;
+    localtime_s(&lt, &t);
+    wchar_t stamp[32];
+    wcsftime(stamp, 32, L"%Y-%m-%d %H:%M:%S", &lt);
+    text += std::wstring(stamp) + L"  " + line + L"\n";
+    if (FILE* f = _wfopen(path.c_str(), L"wt, ccs=UTF-8")) {
+        fputws(text.c_str(), f);
+        fclose(f);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     wchar_t ev[8] = L"";
     g_test = GetEnvironmentVariableW(L"VAGII_TEST", ev, 8) && ev[0] == L'1';
@@ -1814,9 +1856,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
             CloseHandle(old);
         }
     }
+    const long long sinceSignIn = SecondsSinceSignIn();
+    const bool atSignIn = g_packaged && sinceSignIn >= 0 && sinceSignIn < SIGN_IN_WINDOW_S;
     HANDLE mtx = CreateMutexW(nullptr, TRUE, g_test ? L"Local\\VagiiMouseTest" : L"Local\\VagiiMouseSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND other = FindWindowW(cls, nullptr)) PostMessageW(other, WM_SHOWME, 0, 0);
+        // A second launch right after sign-in (Windows reopening apps) must not pop the window open.
+        if (!atSignIn)
+            if (HWND other = FindWindowW(cls, nullptr)) PostMessageW(other, WM_SHOWME, 0, 0);
+        if (g_packaged) LaunchLog(L"second launch, " + std::to_wstring(sinceSignIn) + L" s after sign-in -> " + (atSignIn ? L"ignored" : L"showed window"));
         return 0;
     }
     bool startHidden = wcsstr(cmd, L"--tray") != nullptr;
@@ -1825,7 +1872,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
 
     QueryPerformanceFrequency(&g_qpf);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (g_packaged && LaunchedByStartupTask()) startHidden = true;
+    if (g_packaged) {
+        bool byTask = LaunchedByStartupTask();
+        if (byTask || atSignIn) startHidden = true;
+        LaunchLog(std::wstring(L"launch ") + APP_VER_WSTR + L", startup task: " + (byTask ? L"yes" : L"no") + L", " +
+                  std::to_wstring(sinceSignIn) + L" s after sign-in -> " + (startHidden ? L"tray" : L"window"));
+    }
     if (StoreMode()) S.startup = 0;  // Store installs start with Windows only once the user turns it on
     IniPath();
     ProbePad();
