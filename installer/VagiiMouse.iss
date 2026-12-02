@@ -47,6 +47,8 @@ Filename: "{app}\VagiiMouse.exe"; Description: "Start Vagii Mouse now"; Flags: n
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /im VagiiMouse.exe /f"; Flags: runhidden; RunOnceId: "KillVagiiMouse"
+; "Start with Windows" sign-in task (the app creates it; see SetStartup)
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Vagii Mouse"" /F"; Flags: runhidden; RunOnceId: "DelSignInTask"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\VagiiMouse"

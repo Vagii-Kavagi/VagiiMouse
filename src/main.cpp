@@ -361,6 +361,61 @@ static void CaptureOriginal() {
 }
 
 #define WM_STARTUP_STATE (WM_APP + 4)
+static DWORD RunHidden(std::wstring cmd, bool childrenBreakAway);
+static std::wstring System32(const wchar_t* exe);
+
+// "Start with Windows" for the GitHub install: a per-user Task Scheduler sign-in task (no admin).
+// Explorer starts Run-key entries one at a time and waits up to ~30 s on each, so with several
+// startup apps a Run entry near the end started minutes after sign-in; a sign-in task starts at
+// once, alongside them.
+static const wchar_t* kSignInTask = L"Vagii Mouse";
+static std::wstring XmlEscape(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'&') o += L"&amp;";
+        else if (c == L'<') o += L"&lt;";
+        else if (c == L'>') o += L"&gt;";
+        else if (c == L'"') o += L"&quot;";
+        else o += c;
+    }
+    return o;
+}
+static bool CreateSignInTask(const std::wstring& exe) {
+    wchar_t dom[256] = L"", usr[256] = L"";
+    GetEnvironmentVariableW(L"USERDOMAIN", dom, 256);
+    GetEnvironmentVariableW(L"USERNAME", usr, 256);
+    if (!usr[0]) return false;
+    std::wstring who = XmlEscape(dom[0] ? std::wstring(dom) + L"\\" + usr : std::wstring(usr));
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.4\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo><Description>Starts Vagii Mouse in the tray when you sign in.</Description></RegistrationInfo>\r\n"
+        L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + who + L"</UserId></LogonTrigger></Triggers>\r\n"
+        L"  <Principals><Principal id=\"Author\"><UserId>" + who + L"</UserId><LogonType>InteractiveToken</LogonType>"
+        L"<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\r\n"
+        L"  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+        L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>"
+        L"<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
+        L"<Priority>4</Priority></Settings>\r\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>" + XmlEscape(exe) + L"</Command><Arguments>--tray</Arguments></Exec></Actions>\r\n"
+        L"</Task>\r\n";
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring path = std::wstring(tmp) + L"VagiiMouse-signin-task.xml";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD wr;
+    WORD bom = 0xFEFF;
+    bool ok = WriteFile(f, &bom, 2, &wr, nullptr) && WriteFile(f, xml.data(), DWORD(xml.size() * 2), &wr, nullptr);
+    CloseHandle(f);
+    if (ok) ok = RunHidden(L"\"" + System32(L"schtasks.exe") + L"\" /Create /TN \"" + kSignInTask + L"\" /XML \"" + path + L"\" /F", false) == 0;
+    DeleteFileW(path.c_str());
+    return ok;
+}
+static void DeleteSignInTask() {
+    RunHidden(L"\"" + System32(L"schtasks.exe") + L"\" /Delete /TN \"" + kSignInTask + L"\" /F", false);
+}
+
 static void SetStartup(bool on) {
     if (g_test || g_fakeStore) return;
     if (g_packaged) {
@@ -379,17 +434,22 @@ static void SetStartup(bool on) {
         }).detach();
         return;
     }
-    HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
-    if (on) {
+    // Off the UI thread: schtasks takes a moment and this also runs on every launch.
+    std::thread([on] {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --tray";
-        RegSetValueExW(k, L"VagiiMouse", 0, REG_SZ, (const BYTE*)cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteValueW(k, L"VagiiMouse");
-    }
-    RegCloseKey(k);
+        bool viaTask = on && CreateSignInTask(exe);
+        if (!on) DeleteSignInTask();
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+        if (on && !viaTask) {  // fallback: the Run key (slow when many apps start at sign-in)
+            std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --tray";
+            RegSetValueExW(k, L"VagiiMouse", 0, REG_SZ, (const BYTE*)cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteValueW(k, L"VagiiMouse");
+        }
+        RegCloseKey(k);
+    }).detach();
 }
 
 // ================================================================ Windows mouse registry reset
@@ -848,7 +908,9 @@ static void TrayAdd() {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
     TrayTip();
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    // Started at sign-in the taskbar may not be ready yet: retry until it takes the icon.
+    if (!Shell_NotifyIconW(NIM_ADD, &g_nid) && !Shell_NotifyIconW(NIM_MODIFY, &g_nid) && g_hwnd)
+        SetTimer(g_hwnd, 5 /*TIMER_TRAYRETRY*/, 1000, nullptr);
 }
 static void TrayUpdate() { if (g_test) return; TrayTip(); Shell_NotifyIconW(NIM_MODIFY, &g_nid); }
 
@@ -1696,6 +1758,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_PERSIST) { KillTimer(h, TIMER_PERSIST); ApplyAll(true); SaveSettings(); }
         else if (wp == TIMER_KEEPACTIVE) KeepActiveTick();
+        else if (wp == 5 /*TIMER_TRAYRETRY*/) {
+            static int tries = 0;
+            if (Shell_NotifyIconW(NIM_ADD, &g_nid) || Shell_NotifyIconW(NIM_MODIFY, &g_nid) || ++tries >= 120) KillTimer(h, 5);
+        }
         else if (wp == TIMER_STATUS && IsWindowVisible(h)) {
             static int lastSig = -1;
             int sig = (g_paused.load() ? 1 : 0) | (DevLive(0) ? 2 : 0) | (DevLive(1) ? 4 : 0);
@@ -1901,7 +1967,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     HANDLE th = CreateThread(nullptr, 0, HookThread, nullptr, 0, &g_hookThreadId);
     WaitForSingleObject(g_hookReady, 5000);
     ApplyAll(false);
-    if (S.startup) SetStartup(true);  // keep the Run entry pointing at this exe
+    if (S.startup) SetStartup(true);  // keep the sign-in task pointing at this exe (and move old Run entries to it)
 
     g_iconBig = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
     g_iconSmall = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
