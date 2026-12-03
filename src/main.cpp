@@ -18,6 +18,7 @@
 #include <bcrypt.h>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -191,6 +192,36 @@ static LARGE_INTEGER g_qpf{};
 static long long Qpc() { LARGE_INTEGER n; QueryPerformanceCounter(&n); return n.QuadPart; }
 static double MsSince(long long t) { return (Qpc() - t) * 1000.0 / g_qpf.QuadPart; }
 
+// ================================================================ diagnostics log
+// DataDir()\diag.log (rolls to diag.old.log at 1 MB): what the hook and boost are doing over time,
+// to find out why Windows notifications and Start menu items sometimes stop reacting.
+static std::mutex g_diagLock;
+static void Diag(const wchar_t* fmt, ...) {
+    wchar_t msg[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vswprintf_s(msg, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::lock_guard<std::mutex> g(g_diagLock);
+    std::wstring dir = DataDir(), path = dir + L"\\diag.log";
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 1024 * 1024)
+        MoveFileExW(path.c_str(), (dir + L"\\diag.old.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (FILE* f = _wfopen(path.c_str(), L"at, ccs=UTF-8")) {
+        fwprintf(f, L"%04d-%02d-%02d %02d:%02d:%02d.%03d  %s\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                 st.wSecond, st.wMilliseconds, msg);
+        fclose(f);
+    }
+}
+// Hook counters (written by the hook, read and reset by the heartbeat on the UI thread).
+static std::atomic<long long> g_cSeen{0}, g_cInjected{0}, g_cSwallow[2], g_cPassOff{0}, g_cPassGame{0}, g_cPassZero{0};
+static std::atomic<long long> g_hookMaxUs{0};
+static std::atomic<bool> g_hookInstalled{false};
+static std::atomic<long long> g_hookInstalledAt{0};
+static long long g_cNudges = 0;  // Keep Active zero-distance moves sent (UI thread only)
+
 static bool GameLikeCursor() {
     CURSORINFO ci{sizeof(ci)};
     if (GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING)) return true;  // hidden cursor (FPS, video)
@@ -208,19 +239,34 @@ static double g_accX = 0, g_accY = 0;
 static long long g_lastQpc = 0;
 static int g_lastDev = -1;
 
+static void NoteHookTime(long long start) {
+    long long us = (Qpc() - start) * 1000000 / g_qpf.QuadPart;
+    long long cur = g_hookMaxUs.load(std::memory_order_relaxed);
+    while (us > cur && !g_hookMaxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {}
+}
+
 static LRESULT CALLBACK LowLevelMouse(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && wp == WM_MOUSEMOVE) {
+        long long t0 = Qpc();
+        g_cSeen.fetch_add(1, std::memory_order_relaxed);
         auto* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lp);
         bool injected = (ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
         bool penOrTouch = (ms->dwExtraInfo & 0xFFFFFF00) == 0xFF515700;
+        if (injected) g_cInjected.fetch_add(1, std::memory_order_relaxed);
         if (!injected && !penOrTouch) {
             long long now = Qpc();
             int dev = ((now - g_lastPadReport.load(std::memory_order_relaxed)) * 1000.0 / g_qpf.QuadPart < 80.0) ? DEV_PAD : DEV_MOUSE;
             g_lastMove[dev].store(now, std::memory_order_relaxed);
             DevHook& d = g_dh[dev];
-            if (!d.on.load(std::memory_order_relaxed)) return CallNextHookEx(nullptr, code, wp, lp);
+            if (!d.on.load(std::memory_order_relaxed)) {
+                g_cPassOff.fetch_add(1, std::memory_order_relaxed);
+                NoteHookTime(t0);
+                return CallNextHookEx(nullptr, code, wp, lp);
+            }
             if (g_gameSafe.load(std::memory_order_relaxed) && GameLikeCursor()) {
                 g_paused.store(true, std::memory_order_relaxed);
+                g_cPassGame.fetch_add(1, std::memory_order_relaxed);
+                NoteHookTime(t0);
                 return CallNextHookEx(nullptr, code, wp, lp);
             }
             g_paused.store(false, std::memory_order_relaxed);
@@ -247,10 +293,14 @@ static LRESULT CALLBACK LowLevelMouse(int code, WPARAM wp, LPARAM lp) {
                         if (after.x != np.x) g_accX = 0;
                         if (after.y != np.y) g_accY = 0;
                     }
+                    g_cSwallow[dev].fetch_add(1, std::memory_order_relaxed);
+                    NoteHookTime(t0);
                     return 1;  // swallow the original move; we placed the cursor ourselves
                 }
             }
+            g_cPassZero.fetch_add(1, std::memory_order_relaxed);
         }
+        NoteHookTime(t0);
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
@@ -285,15 +335,21 @@ static DWORD WINAPI HookThread(LPVOID) {
             if (msg.wParam && !hook) {
                 g_accX = g_accY = 0;
                 hook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouse, GetModuleHandleW(nullptr), 0);
+                DWORD err = hook ? 0 : GetLastError();
+                g_hookInstalled = hook != nullptr;
+                g_hookInstalledAt = Qpc();
+                Diag(L"hook INSTALLED %s (error %lu)", hook ? L"ok" : L"FAILED", err);
             } else if (!msg.wParam && hook) {
-                UnhookWindowsHookEx(hook);
+                BOOL ok = UnhookWindowsHookEx(hook);
                 hook = nullptr;
+                g_hookInstalled = false;
+                Diag(L"hook REMOVED (%s)", ok ? L"ok" : L"unhook failed - Windows may have dropped it already");
             }
             continue;
         }
         DispatchMessageW(&msg);
     }
-    if (hook) UnhookWindowsHookEx(hook);
+    if (hook) { UnhookWindowsHookEx(hook); Diag(L"hook removed at exit"); }
     DestroyWindow(raw);
     return 0;
 }
@@ -310,6 +366,13 @@ static void UpdateHook() {
     }
     // Also hook while the window is open so the device cards can show which one is moving.
     bool visible = g_hwnd && IsWindowVisible(g_hwnd);
+    static int lastSig = -1;
+    int sig = (boost ? 1 : 0) | (visible ? 2 : 0) | (g_dh[0].on ? 4 : 0) | (g_dh[1].on ? 8 : 0) | (IsIconic(g_hwnd) ? 16 : 0);
+    if (sig != lastSig) {
+        lastSig = sig;
+        Diag(L"hook wanted=%d (boost mouse=%d trackpad=%d, window open=%d minimized=%d)", boost || visible,
+             (int)g_dh[0].on, (int)g_dh[1].on, visible, g_hwnd && IsIconic(g_hwnd) ? 1 : 0);
+    }
     PostThreadMessageW(g_hookThreadId, HM_SETHOOK, boost || visible, 0);
 }
 
@@ -334,6 +397,11 @@ static void ApplyAll(bool persist) {
         g_dh[i].strength = S.dev[i].accelStrength * 0.1;
     }
     g_gameSafe = S.gameSafe != 0;
+    static std::wstring lastCfg;
+    wchar_t cfg[200];
+    swprintf_s(cfg, L"settings: mouse level=%d accel=%d | trackpad level=%d accel=%d present=%d | boost enabled=%d gameSafe=%d keepActive=%d",
+               m.level, m.accelMode, S.dev[DEV_PAD].level, S.dev[DEV_PAD].accelMode, (int)g_padPresent, S.enabled, S.gameSafe, S.keepActive);
+    if (lastCfg != cfg) { lastCfg = cfg; Diag(L"%s", cfg); }
     UpdateHook();
 }
 
@@ -942,7 +1010,7 @@ static void RestoreOriginal(int dev) {
     d.accelMode = dev == DEV_MOUSE ? (d.origAccel ? 1 : 0) : 0;
     Changed(false);
 }
-static void ToggleBoost() { S.enabled = !S.enabled; Changed(false); }
+static void ToggleBoost() { S.enabled = !S.enabled; Diag(L"boost toggled %s", S.enabled ? L"ON" : L"OFF"); Changed(false); }
 
 // Keep active: when there has been no real input for KEEP_IDLE_MS, send a zero-distance mouse
 // move. It resets Windows' idle clock (what idle-based timers read) without moving the cursor.
@@ -957,12 +1025,18 @@ static void KeepActiveTick() {
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_MOVE;  // dx = dy = 0
     UINT sent = SendInput(1, &in, sizeof(in));
+    if (sent) g_cNudges++;
+    else Diag(L"keep active: SendInput failed (error %lu)", GetLastError());
     if (g_keepTest && sent) {
         int n = (int)GetPrivateProfileIntW(L"mouse", L"keepNudges", 0, g_ini) + 1;
         WritePrivateProfileStringW(L"mouse", L"keepNudges", std::to_wstring(n).c_str(), g_ini);
     }
 }
-static void ToggleKeepActive() { S.keepActive = !S.keepActive; SaveSettings(); TrayUpdate(); Redraw(); }
+static void ToggleKeepActive() {
+    S.keepActive = !S.keepActive;
+    Diag(L"keep active turned %s", S.keepActive ? L"ON" : L"OFF");
+    SaveSettings(); TrayUpdate(); Redraw();
+}
 static bool DevLive(int dev) { long long t = g_lastMove[dev].load(); return t && MsSince(t) < 350; }
 
 // Ctrl+Alt+S: next stage of whichever device moved last.
@@ -974,8 +1048,71 @@ static void CycleStage() {
     for (size_t i = 0; i < st.size(); i++)
         if (st[i] == cur) { next = st[(i + 1) % st.size()]; break; }
     S.dev[dev].level = next;
+    Diag(L"stage hotkey: %s level -> %d", dev == DEV_PAD ? L"trackpad" : L"mouse", next);
     Changed(false);
     MessageBeep(MB_OK);
+}
+
+// Tray > "Save diagnostics log": copy the log (older part first) to Documents\Vagii Mouse and show it.
+// Documents, because a Store install's AppData files are redirected into a hidden package folder.
+static void SaveDiagLog() {
+    wchar_t docs[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs))) {
+        MessageBoxW(g_hwnd, L"Couldn't find your Documents folder.", L"Vagii Mouse", MB_ICONWARNING);
+        return;
+    }
+    std::wstring dir = std::wstring(docs) + L"\\Vagii Mouse";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    time_t t = time(nullptr); tm lt; localtime_s(&lt, &t);
+    wchar_t stamp[32]; wcsftime(stamp, 32, L"%Y%m%d-%H%M%S", &lt);
+    std::wstring out = dir + L"\\vagii-mouse-diag-" + stamp + L".log";
+    Diag(L"diagnostics log saved to %s", out.c_str());
+    std::string all;
+    {
+        std::lock_guard<std::mutex> g(g_diagLock);
+        for (const wchar_t* name : {L"\\diag.old.log", L"\\diag.log"}) {
+            if (FILE* f = _wfopen((DataDir() + name).c_str(), L"rb")) {
+                char buf[65536];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
+                fclose(f);
+            }
+        }
+    }
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f || (!all.empty() && fwrite(all.data(), 1, all.size(), f) != all.size())) {
+        if (f) fclose(f);
+        MessageBoxW(g_hwnd, (L"Couldn't save the log to:\n" + out).c_str(), L"Vagii Mouse", MB_ICONWARNING);
+        return;
+    }
+    fclose(f);
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + out + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+// Once a minute: what the hook did since the last line. Quiet minutes are written only every 10 min.
+static const UINT TIMER_DIAG = 6;
+static void DiagHeartbeat() {
+    static int quiet = 0;
+    static POINT lastPt{-99999, -99999};
+    long long seen = g_cSeen.exchange(0), inj = g_cInjected.exchange(0);
+    long long sw0 = g_cSwallow[0].exchange(0), sw1 = g_cSwallow[1].exchange(0);
+    long long off = g_cPassOff.exchange(0), game = g_cPassGame.exchange(0), zero = g_cPassZero.exchange(0);
+    long long maxUs = g_hookMaxUs.exchange(0), nudges = g_cNudges;
+    g_cNudges = 0;
+    LASTINPUTINFO li{sizeof(li)};
+    double idle = GetLastInputInfo(&li) ? (GetTickCount() - li.dwTime) / 1000.0 : -1;
+    POINT pt{};
+    GetCursorPos(&pt);
+    bool moved = lastPt.x != -99999 && (pt.x != lastPt.x || pt.y != lastPt.y);
+    lastPt = pt;
+    bool installed = g_hookInstalled.load();
+    bool lost = installed && moved && seen == 0 && MsSince(g_hookInstalledAt.load()) > 60000;
+    if (seen || nudges || lost || ++quiet >= 10) {
+        quiet = 0;
+        Diag(L"minute: hook=%s | moves seen=%lld: boosted mouse=%lld trackpad=%lld, passed boost-off=%lld game=%lld no-move=%lld, injected=%lld | slowest=%lldus | idle=%.0fs pointerMoved=%d nudges=%lld",
+             installed ? L"on" : L"off", seen, sw0, sw1, off, game, zero, inj, maxUs, idle, moved ? 1 : 0, nudges);
+    }
+    if (lost) Diag(L"WARNING: the pointer moved but the hook saw no moves - Windows may have dropped the hook");
 }
 
 static void ShowMain() {
@@ -1700,6 +1837,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RegisterHotKey(h, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
             RegisterHotKey(h, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'K');
             SetTimer(h, TIMER_KEEPACTIVE, 15 * 1000, nullptr);
+            SetTimer(h, TIMER_DIAG, 60 * 1000, nullptr);
+            WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION);
         }
         TrayAdd();
         SetTimer(h, TIMER_STATUS, 150, nullptr);
@@ -1750,6 +1889,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_APP + 20: SaveDiagLog(); return 0;  // tools\diag-test.ps1: same as the tray item
+    case WM_WTSSESSION_CHANGE: {
+        static const wchar_t* names[] = {L"?", L"console connect", L"console disconnect", L"remote connect", L"remote disconnect",
+                                         L"logon", L"logoff", L"lock", L"unlock", L"remote control"};
+        Diag(L"session: %s", wp < 10 ? names[wp] : L"other");
+        break;
+    }
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMSUSPEND) Diag(L"power: going to sleep");
+        else if (wp == PBT_APMRESUMEAUTOMATIC) Diag(L"power: woke up");
+        else if (wp == PBT_APMRESUMESUSPEND) Diag(L"power: woke up (user)");
+        break;
+    case WM_DISPLAYCHANGE:
+        Diag(L"display changed: %dx%d", LOWORD(lp), HIWORD(lp));
+        break;
     case WM_HOTKEY:
         if (wp == 1) { ToggleBoost(); MessageBeep(S.enabled ? MB_OK : MB_ICONASTERISK); }
         else if (wp == 2) CycleStage();
@@ -1758,6 +1912,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_PERSIST) { KillTimer(h, TIMER_PERSIST); ApplyAll(true); SaveSettings(); }
         else if (wp == TIMER_KEEPACTIVE) KeepActiveTick();
+        else if (wp == TIMER_DIAG) DiagHeartbeat();
         else if (wp == 5 /*TIMER_TRAYRETRY*/) {
             static int tries = 0;
             if (Shell_NotifyIconW(NIM_ADD, &g_nid) || Shell_NotifyIconW(NIM_MODIFY, &g_nid) || ++tries >= 120) KillTimer(h, 5);
@@ -1791,6 +1946,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(m, MF_STRING, 4, L"Reset everything to Windows default");
             if (U.state.load() == U_AVAILABLE || U.state.load() == U_READY) AppendMenuW(m, MF_STRING, 6, L"Update available\x2026");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, 7, L"Save diagnostics log to Documents");
             AppendMenuW(m, MF_STRING, 5, L"Exit");
             POINT pt; GetCursorPos(&pt);
             SetForegroundWindow(h);
@@ -1803,6 +1959,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             case 4: ResetDefault(DEV_MOUSE); if (g_padPresent) ResetDefault(DEV_PAD); break;
             case 5: DestroyWindow(h); break;
             case 6: S.page = PAGE_SETTINGS; ShowMain(); Redraw(); break;
+            case 7: SaveDiagLog(); break;
             }
         }
         return 0;
@@ -1949,6 +2106,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     IniPath();
     ProbePad();
     LoadSettings();
+    {
+        wchar_t exe[MAX_PATH] = L"";
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        Diag(L"==== Vagii Mouse %s started (pid %lu, %s, %s) args: %s", APP_VER_WSTR, GetCurrentProcessId(),
+             g_packaged ? L"Store" : L"GitHub", exe, cmd && *cmd ? cmd : L"(none)");
+    }
     CaptureOriginal();
     if (pg) S.page = std::clamp(_wtoi(pg + 7), 0, 2);
     if (us && g_test) { U.state = _wtoi(us + 6); U.latest = L"v1.3.0"; U.progress = 420; U.error = L"Couldn't reach GitHub. Check your connection and try again."; }
@@ -2012,6 +2175,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    Diag(L"exiting");
     PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
     WaitForSingleObject(th, 2000);
     SafeRelease(g_br); SafeRelease(g_rt); SafeRelease(g_dw); SafeRelease(g_d2d);
