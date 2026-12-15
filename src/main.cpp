@@ -287,12 +287,26 @@ static LRESULT CALLBACK LowLevelMouse(int code, WPARAM wp, LPARAM lp) {
                     g_accX = fx - ix;
                     g_accY = fy - iy;
                     POINT np{cur.x + ix, cur.y + iy};
-                    SetCursorPos(np.x, np.y);
-                    POINT after;
-                    if (GetCursorPos(&after)) {  // hit a screen edge: drop the carried fraction
-                        if (after.x != np.x) g_accX = 0;
-                        if (after.y != np.y) g_accY = 0;
+                    // Keep the target on a monitor; at an edge drop the carried fraction.
+                    MONITORINFO mi{sizeof(mi)};
+                    if (GetMonitorInfoW(MonitorFromPoint(np, MONITOR_DEFAULTTONEAREST), &mi)) {
+                        long cx = std::clamp(np.x, mi.rcMonitor.left, mi.rcMonitor.right - 1);
+                        long cy = std::clamp(np.y, mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+                        if (cx != np.x) g_accX = 0;
+                        if (cy != np.y) g_accY = 0;
+                        np = {cx, cy};
                     }
+                    // Move with a real (injected) absolute input event instead of SetCursorPos, so
+                    // the pointer stack (Start, flyouts, XAML) sees the hover and the first click counts.
+                    // The hook skips injected events, so this one passes straight through.
+                    long vl = GetSystemMetrics(SM_XVIRTUALSCREEN), vt = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    long vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)), vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                    INPUT in{};
+                    in.type = INPUT_MOUSE;
+                    in.mi.dx = (LONG)std::min<long long>(65535, ((long long)(np.x - vl) * 65536 + vw - 1) / vw);
+                    in.mi.dy = (LONG)std::min<long long>(65535, ((long long)(np.y - vt) * 65536 + vh - 1) / vh);
+                    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    if (SendInput(1, &in, sizeof(in)) != 1) SetCursorPos(np.x, np.y);  // fallback
                     g_cSwallow[dev].fetch_add(1, std::memory_order_relaxed);
                     NoteHookTime(t0);
                     return 1;  // swallow the original move; we placed the cursor ourselves
