@@ -1382,18 +1382,20 @@ static void DrawDevicePage(int dev) {
         }
         if (Over(hit) && ui.wheel) SetLevel(dev, d.level + (ui.wheel > 0 ? 1 : -1));
         Arc(cx, cy, rad, A0, A0 + SWEEP, C_CARD2, 14);
-        // Windows range marker (1..20) in a dimmer tone under the fill
+        // Use a separate hue below the Windows limit, including unfilled levels.
         float winEnd = A0 + SWEEP * (WIN_MAX - 1) / float(MAX_LEVEL - 1);
-        Arc(cx, cy, rad, A0, winEnd, C_CARD3, 14);
+        Arc(cx, cy, rad, A0, winEnd, 0x22554F, 14);
         float t = (d.level - 1) / float(MAX_LEVEL - 1);
-        Arc(cx, cy, rad, A0, A0 + SWEEP * t, acc, 14);
+        float end = A0 + SWEEP * t;
+        Arc(cx, cy, rad, A0, std::min(end, winEnd), 0x48D7BC, 14);
+        if (end > winEnd) Arc(cx, cy, rad, winEnd, end, acc, 14);
         float ka = (A0 + SWEEP * t) * 3.14159265f / 180.f;
         Circle(cx + rad * cosf(ka), cy + rad * sinf(ka), (hov || ui.active == 200) ? 11.f : 9.f, C_WHITE);
         // tick for the Windows max
         float wa = winEnd * 3.14159265f / 180.f;
         g_rt->DrawLine(D2D1::Point2F(cx + (rad + 12) * cosf(wa), cy + (rad + 12) * sinf(wa)),
                        D2D1::Point2F(cx + (rad + 20) * cosf(wa), cy + (rad + 20) * sinf(wa)), B(C_DIM), 2);
-        Txt(L"20", R(cx + (rad + 30) * cosf(wa) - 12, cy + (rad + 30) * sinf(wa) - 9, 24, 18), fSmall, C_DIM, DWRITE_TEXT_ALIGNMENT_CENTER);
+        Txt(L"Win 20", R(cx - 183, cy + (rad + 30) * sinf(wa) - 9, 50, 18), fSmall, 0x48D7BC, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         Txt(std::to_wstring(d.level), R(cx - 90, cy - 44, 180, 70), fDial, d.level > WIN_MAX ? accT : C_TEXT, DWRITE_TEXT_ALIGNMENT_CENTER);
         Txt(L"of 100", R(cx - 60, cy + 22, 120, 20), fSmall, C_DIM, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1411,6 +1413,7 @@ static void DrawDevicePage(int dev) {
         float y = 396;
         Txt(dev ? L"SPEED STAGES" : L"DPI STAGES", R(X, y, 200, 16), fLabel, C_DIM);
         auto& st = d.stages;
+        if (!st.empty() && Button(253, R(X + 262, y - 6, 94, 26), L"Edit stages")) g_menuStage = MAX_STAGES;
         float x = X, pw = 54, ph = 34, gap = 7;
         for (size_t i = 0; i < st.size(); i++) {
             RF r = R(x, y + 24, pw, ph);
@@ -1513,8 +1516,8 @@ static void DrawDevicePage(int dev) {
         if (c) ToggleBoost();
     }
     float bw = (RW - 10) / 2;
-    if (Button(251, R(RX, 456, bw, 38), L"Reset to default")) ResetDefault(dev);
-    if (Button(252, R(RX + bw + 10, 456, bw, 38), L"Restore original")) RestoreOriginal(dev);
+    if (Button(251, R(RX, 456, bw, 38), L"Default (level 10)")) ResetDefault(dev);
+    if (Button(252, R(RX + bw + 10, 456, bw, 38), L"Original Windows")) RestoreOriginal(dev);
 }
 
 static const int kDpiSteps[] = {400, 600, 800, 1000, 1200, 1600, 2000, 2400, 3200, 4000, 4800, 6400, 8000, 12000, 16000, 20000, 26000, 32000};
@@ -1705,6 +1708,17 @@ static void Render() {
 static void StageMenu(int idx) {
     int dev = CurDev();
     auto& st = S.dev[dev].stages;
+    if (idx == MAX_STAGES) {
+        HMENU stages = CreatePopupMenu();
+        for (size_t i = 0; i < st.size(); ++i) {
+            std::wstring label = L"Level " + std::to_wstring(st[i]);
+            if (!dev) label += L"  (" + std::to_wstring(EffDpi(st[i])) + L" DPI)";
+            AppendMenuW(stages, MF_STRING, i + 1, label.c_str());
+        }
+        POINT mouse; GetCursorPos(&mouse);
+        idx = (int)TrackPopupMenu(stages, TPM_RIGHTBUTTON | TPM_RETURNCMD, mouse.x, mouse.y, 0, g_hwnd, nullptr) - 1;
+        DestroyMenu(stages);
+    }
     if (idx < 0 || idx >= (int)st.size()) return;
     HMENU m = CreatePopupMenu();
     wchar_t buf[96];
