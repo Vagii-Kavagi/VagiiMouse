@@ -1406,14 +1406,14 @@ static void DrawDevicePage(int dev) {
     const wchar_t* win = dev ? L"Windows touchpad" : L"Windows";
     if (d.level > WIN_MAX) swprintf_s(buf, L"%s 20/20  +  boost \x00D7%.2f", win, BoostFor(d.level));
     else swprintf_s(buf, L"%s speed %d/20 \x00B7 no boost", win, d.level);
-    Txt(buf, R(cx - 180, cy + 124, 360, 20), fBody, C_DIM, DWRITE_TEXT_ALIGNMENT_CENTER);
+    Txt(buf, R(cx - 180, cy + 124, 360, 20), fBody, d.level > WIN_MAX ? accT : C_DIM, DWRITE_TEXT_ALIGNMENT_CENTER);
 
     // ---- stages
     {
         float y = 396;
         Txt(dev ? L"SPEED STAGES" : L"DPI STAGES", R(X, y, 200, 16), fLabel, C_DIM);
         auto& st = d.stages;
-        if (!st.empty() && Button(253, R(X + 262, y - 6, 94, 26), L"Edit stages")) g_menuStage = MAX_STAGES;
+        if (!st.empty() && Button(253, R(X + 262, y - 6, 94, 26), L"Edit stages \x203A", C_BG, 0x77BAFF)) g_menuStage = MAX_STAGES;
         float x = X, pw = 54, ph = 34, gap = 7;
         for (size_t i = 0; i < st.size(); i++) {
             RF r = R(x, y + 24, pw, ph);
@@ -1438,7 +1438,7 @@ static void DrawDevicePage(int dev) {
             Stroke(R(r.left + 0.5f, r.top + 0.5f, 33, ph - 1), 9, hov ? C_DIM : C_CARD3, 1);
             Txt(IC_ADD, r, fIcon, C_DIM, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-        Txt(L"Click to use \x00B7 + adds the current level \x00B7 right-click to save or remove", R(X, y + 66, 380, 16), fSmall, C_FAINT);
+        Txt(L"Click to use \x00B7 + adds the current level \x00B7 Edit to save or remove", R(X, y + 66, 380, 16), fSmall, C_FAINT);
         Txt(L"Ctrl+Alt+S cycles stages from anywhere", R(X, y + 84, 380, 16), fSmall, C_FAINT);
     }
 
@@ -1516,8 +1516,8 @@ static void DrawDevicePage(int dev) {
         if (c) ToggleBoost();
     }
     float bw = (RW - 10) / 2;
-    if (Button(251, R(RX, 456, bw, 38), L"Default (level 10)")) ResetDefault(dev);
-    if (Button(252, R(RX + bw + 10, 456, bw, 38), L"Original Windows")) RestoreOriginal(dev);
+    if (Button(251, R(RX, 456, bw, 38), L"Default \x00B7 level 10")) ResetDefault(dev);
+    if (Button(252, R(RX + bw + 10, 456, bw, 38), L"Restore Windows setup")) RestoreOriginal(dev);
 }
 
 static const int kDpiSteps[] = {400, 600, 800, 1000, 1200, 1600, 2000, 2400, 3200, 4000, 4800, 6400, 8000, 12000, 16000, 20000, 26000, 32000};
